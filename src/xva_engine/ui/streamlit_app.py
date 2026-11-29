@@ -26,10 +26,22 @@ from xva_engine.products.zcb import ZcbPricer
 from xva_engine.products.irs import IrsPricer
 from xva_engine.engine import XVAEngine
 import uuid as _uuid
+from xva_engine.ui.cesp import (
+    CESPPlayer, list_installed_packs, install_pack, save_config, CORE_CATEGORIES
+)
 
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="XVA Engine", layout="wide")
 st.title("XVA Engine")
+
+# ---------------------------------------------------------------------------
+# CESP — initialise player once per browser session
+# ---------------------------------------------------------------------------
+if "_cesp_player" not in st.session_state:
+    st.session_state["_cesp_player"] = CESPPlayer()
+    st.session_state["_cesp_player"].session_start()
+
+_cesp: CESPPlayer = st.session_state["_cesp_player"]
 
 
 def _df_to_csv(df: pd.DataFrame) -> bytes:
@@ -98,6 +110,57 @@ with st.sidebar:
     st.divider()
     run_btn = st.button("Run XVA Engine", type="primary", use_container_width=True)
 
+    # -----------------------------------------------------------------------
+    # Sounds
+    # -----------------------------------------------------------------------
+    st.divider()
+    st.header("🔊 Sounds (CESP)")
+
+    _installed_packs = list_installed_packs()
+    _active_pack = _cesp.cfg.get("active_pack")
+
+    if not _installed_packs:
+        st.caption("No packs installed.")
+        _install_name = st.text_input("Pack name to install", value="peon", key="cesp_install_name")
+        if st.button("Install pack", key="cesp_install_btn"):
+            with st.spinner(f"Installing '{_install_name}'…"):
+                _ok, _msg = install_pack(_install_name)
+            if _ok:
+                st.success(_msg)
+                _cesp.set_active_pack(_install_name)
+                st.rerun()
+            else:
+                st.error(_msg)
+    else:
+        _pack_options = _installed_packs
+        _pack_idx = _pack_options.index(_active_pack) if _active_pack in _pack_options else 0
+        _chosen_pack = st.selectbox("Active pack", _pack_options, index=_pack_idx, key="cesp_pack_sel")
+        if _chosen_pack != _active_pack:
+            _cesp.set_active_pack(_chosen_pack)
+
+        _vol = st.slider("Volume", 0.0, 1.0, float(_cesp.volume), 0.05, key="cesp_vol")
+        if abs(_vol - _cesp.volume) > 0.001:
+            _cesp.volume = _vol
+
+        _muted = st.toggle("Mute all sounds", value=_cesp.muted, key="cesp_mute")
+        if _muted != _cesp.muted:
+            _cesp.muted = _muted
+
+        with st.expander("Category toggles"):
+            for _cat in CORE_CATEGORIES:
+                _enabled = st.checkbox(_cat, value=_cesp.is_category_enabled(_cat), key=f"cesp_{_cat}")
+                if _enabled != _cesp.is_category_enabled(_cat):
+                    _cesp.set_category_enabled(_cat, _enabled)
+
+        with st.expander("Install another pack"):
+            _install_name2 = st.text_input("Pack name", value="glados", key="cesp_install_name2")
+            if st.button("Install", key="cesp_install_btn2"):
+                with st.spinner(f"Installing '{_install_name2}'…"):
+                    _ok2, _msg2 = install_pack(_install_name2)
+                st.success(_msg2) if _ok2 else st.error(_msg2)
+                if _ok2:
+                    st.rerun()
+
 
 # ---------------------------------------------------------------------------
 # Parse inputs
@@ -140,42 +203,50 @@ def _parse_inputs():
 # Run
 # ---------------------------------------------------------------------------
 if run_btn:
+    _cesp.task_acknowledge()
     ns_list, curve, cmap, cfg = _parse_inputs()
     bank_cr = cmap.get("BANK", list(cmap.values())[-1])
     all_res = {}
-    with st.spinner("Running Monte Carlo simulation..."):
-        for ns in ns_list:
-            cc = cmap.get(ns.counterparty_id, bank_cr)
-            eng = XVAEngine.__new__(XVAEngine)
-            eng.netting_set       = ns
-            eng.config            = cfg
-            eng.funding_spread    = s_f
-            eng.cost_of_capital   = c_cap
-            eng.output_dir        = "output"
-            eng.discount_curve    = DiscountCurve(curve)
-            eng.cpty_credit_model = CreditCurveModel(cc)
-            eng.bank_credit_model = CreditCurveModel(bank_cr)
-            eng.pricers = []
-            for t in ns.trades:
-                if t.trade_type == "ZCB":
-                    eng.pricers.append(ZcbPricer(t))
-                elif t.trade_type == "IRS":
-                    eng.pricers.append(IrsPricer(t))
-            eng.csa_schema = None
-            eng.run_id = str(_uuid.uuid4())[:8]
-            all_res[ns.netting_set_id] = eng.run()
-    st.session_state.update(
-        all_results=all_res, ns_list=ns_list,
-        curve=curve, cmap=cmap, cfg=cfg,
-        bank_cr=bank_cr, s_f=s_f, c_cap=c_cap,
-        currency=curve.currency,
-    )
-    st.success(f"Done — {len(all_res)} netting set(s) processed.")
+    try:
+        with st.spinner("Running Monte Carlo simulation..."):
+            for ns in ns_list:
+                cc = cmap.get(ns.counterparty_id, bank_cr)
+                eng = XVAEngine.__new__(XVAEngine)
+                eng.netting_set       = ns
+                eng.config            = cfg
+                eng.funding_spread    = s_f
+                eng.cost_of_capital   = c_cap
+                eng.output_dir        = "output"
+                eng.discount_curve    = DiscountCurve(curve)
+                eng.cpty_credit_model = CreditCurveModel(cc)
+                eng.bank_credit_model = CreditCurveModel(bank_cr)
+                eng.pricers = []
+                for t in ns.trades:
+                    if t.trade_type == "ZCB":
+                        eng.pricers.append(ZcbPricer(t))
+                    elif t.trade_type == "IRS":
+                        eng.pricers.append(IrsPricer(t))
+                eng.csa_schema = None
+                eng.run_id = str(_uuid.uuid4())[:8]
+                all_res[ns.netting_set_id] = eng.run()
+        st.session_state.update(
+            all_results=all_res, ns_list=ns_list,
+            curve=curve, cmap=cmap, cfg=cfg,
+            bank_cr=bank_cr, s_f=s_f, c_cap=c_cap,
+            currency=curve.currency,
+        )
+        _cesp.task_complete()
+        st.success(f"Done — {len(all_res)} netting set(s) processed.")
+    except Exception as _exc:
+        _cesp.task_error()
+        st.error(f"Engine error: {_exc}")
+        raise
 
 # ---------------------------------------------------------------------------
 # Guard
 # ---------------------------------------------------------------------------
 if "all_results" not in st.session_state:
+    _cesp.input_required()
     st.info("Configure inputs in the sidebar and press **Run XVA Engine** to begin.")
     st.stop()
 
